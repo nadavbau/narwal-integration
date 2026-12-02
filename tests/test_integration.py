@@ -242,3 +242,35 @@ async def test_clean_includes_map_id_without_loaded_map(hass: HomeAssistant, set
 
     task = decode("StartClean_Request", robot.requests("clean/start_clean")[-1])["task"]
     assert task["mapId"] == 1
+
+
+async def test_clean_zones_command(hass: HomeAssistant, setup, robot) -> None:
+    # Fake map: 20x10 cells, border left -10 / bottom -5, rotated 90° clockwise,
+    # so the image is (10 + 16) x (20 + 16) cells including the 8-cell margin.
+    # Image x runs along grid y (bottom -> top), image y along grid x.
+    zone = [(8 + 2) / 26, (8 + 3) / 36, (8 + 6) / 26, (8 + 12) / 36]
+    await hass.services.async_call(
+        "vacuum", "send_command",
+        {"entity_id": VACUUM, "command": "clean_zones",
+         "params": {"zones": [zone], "mode": "Vacuum Only", "passes": 2}},
+        blocking=True,
+    )
+    task = decode("StartClean_Request", robot.requests("clean/start_clean")[-1])["task"]
+    assert task["taskType"] == "TASK_TYPE_GENERAL_SWEEP"
+    (item,) = task["items"]
+    # Pixel cells x 3..11, y 2..5 (outermost cell centres inside), minus the border.
+    corners = [{"x": -7, "y": -3}, {"x": 1, "y": -3}, {"x": 1, "y": 0}, {"x": -7, "y": 0}]
+    assert item["zone"] == {
+        "zoneType": "ZONE_TYPE_ZONE", "zoneId": 1,
+        "selectionBounds": corners, "cleaningBounds": corners,
+    }
+    assert item["param"]["mode"] == "CLEAN_MODE_SWEEP"
+    assert item["param"]["sweepTime"] == 2
+
+    for bad in ([[0.1, 0.1, 0.1, 0.5]], [[0.1, 0.2, 1.5, 0.3]], [["a"]], []):
+        with pytest.raises(ServiceValidationError):
+            await hass.services.async_call(
+                "vacuum", "send_command",
+                {"entity_id": VACUUM, "command": "clean_zones", "params": {"zones": bad}},
+                blocking=True,
+            )

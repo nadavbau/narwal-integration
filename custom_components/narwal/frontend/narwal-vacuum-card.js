@@ -1,4 +1,5 @@
-const CARD_VERSION = "2.0.0";
+const CARD_VERSION = "2.1.0";
+const SVG_NS = "http://www.w3.org/2000/svg";
 
 const MODES = [
   { label: "Vacuum & Mop", value: "Vacuum & Mop" },
@@ -93,6 +94,9 @@ class NarwalVacuumCard extends HTMLElement {
   constructor() {
     super();
     this._selectedRooms = new Set();
+    this._zones = []; // [x1, y1, x2, y2] as fractions of the map image
+    this._drawing = false;
+    this._drag = null;
     this._selectedMode = "Vacuum & Mop";
     this._initialized = false;
     this._mapPicture = null;
@@ -122,6 +126,8 @@ class NarwalVacuumCard extends HTMLElement {
   setConfig(config) {
     if (!config.entity) throw new Error("'entity' is required (vacuum entity ID)");
     this._config = { ...config };
+    this._drawing = false;
+    this._drag = null;
     if (this._initialized) {
       this._initialized = false;
       if (this.shadowRoot) this.shadowRoot.innerHTML = "";
@@ -184,14 +190,21 @@ class NarwalVacuumCard extends HTMLElement {
           .banner.show { display: flex; }
           .banner.error { background: rgba(219, 68, 55, 0.15); color: var(--error-color, #db4437); }
           .banner.maint { background: rgba(255, 166, 0, 0.15); color: var(--warning-color, #ffa600); }
-          .map-container { width: 100%; border-radius: 12px; overflow: hidden;
+          .map-container { position: relative; width: 100%; border-radius: 12px; overflow: hidden;
             background: var(--card-background-color, #1c1c1c); margin: 8px 0 16px;
             aspect-ratio: 4/3; display: flex; align-items: center; justify-content: center; }
           .map-container img { width: 100%; height: 100%; object-fit: contain; }
+          .map-container svg { position: absolute; inset: 0; width: 100%; height: 100%;
+            pointer-events: none; }
+          .map-container.drawing svg { pointer-events: auto; cursor: crosshair; touch-action: none; }
+          .map-container.drawing { outline: 2px dashed var(--primary); outline-offset: -2px; }
+          .zone { fill: rgba(3, 169, 244, 0.25); stroke: var(--primary); stroke-width: 2;
+            vector-effect: non-scaling-stroke; }
           .map-container .no-map { color: var(--secondary-text-color); font-size: 0.85em; }
           .section-label { font-size: 0.75em; font-weight: 600; text-transform: uppercase;
             letter-spacing: 0.5px; color: var(--secondary-text-color); margin-bottom: 8px; }
           .row-head { display: flex; align-items: baseline; gap: 12px; }
+          .zones-head { margin-bottom: 8px; }
           .select-link { font-size: 0.75em; cursor: pointer; color: var(--primary); user-select: none; }
           .select-link:hover { text-decoration: underline; }
           .chips { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
@@ -226,6 +239,12 @@ class NarwalVacuumCard extends HTMLElement {
           <div class="banner maint">${ICON("mdi:wrench-clock", 18)}<span class="text"></span></div>
           <div class="map-container"><span class="no-map">No map available</span></div>
 
+          <div class="row-head zones-head">
+            <div class="section-label">Zones</div>
+            <a class="select-link" id="draw-zone">Draw zone</a>
+            <a class="select-link" id="clear-zones">Clear</a>
+          </div>
+
           <div class="row-head">
             <div class="section-label">Rooms</div>
             <a class="select-link" id="select-all">Select all</a>
@@ -254,6 +273,8 @@ class NarwalVacuumCard extends HTMLElement {
     const root = this.shadowRoot;
     root.getElementById("select-all").addEventListener("click", () => this._selectAll());
     root.getElementById("select-none").addEventListener("click", () => this._selectNone());
+    root.getElementById("draw-zone").addEventListener("click", () => this._toggleDrawing());
+    root.getElementById("clear-zones").addEventListener("click", () => { this._zones = []; this._renderZones(); });
     this._buildModes();
     this._buildActions();
   }
@@ -364,6 +385,7 @@ class NarwalVacuumCard extends HTMLElement {
         const btn = this._chip(name, () => {
           if (this._selectedRooms.has(rid)) this._selectedRooms.delete(rid);
           else this._selectedRooms.add(rid);
+          if (this._selectedRooms.size) { this._zones = []; this._renderZones(); }
           btn.classList.toggle("active", this._selectedRooms.has(rid));
           this._updateStartButton();
         });
@@ -436,6 +458,7 @@ class NarwalVacuumCard extends HTMLElement {
     if (!state) {
       mapContainer.innerHTML = `<span class="no-map">No map available</span>`;
       this._mapPicture = null;
+      this._svg = null;
       return;
     }
     let img = mapContainer.querySelector("img");
@@ -444,7 +467,24 @@ class NarwalVacuumCard extends HTMLElement {
       img = document.createElement("img");
       img.alt = "Vacuum map";
       img.onerror = () => { this._mapPicture = null; };
+      // Overlay in the image's own pixels; "meet" letterboxes exactly like
+      // object-fit: contain, so zones line up with the map.
+      img.onload = () => {
+        const viewBox = `0 0 ${img.naturalWidth} ${img.naturalHeight}`;
+        // A different image size means a new map: drawn zones no longer fit it.
+        const old = this._svg.getAttribute("viewBox");
+        if (old && old !== viewBox) this._zones = [];
+        this._svg.setAttribute("viewBox", viewBox);
+        this._renderZones();
+      };
       mapContainer.appendChild(img);
+      this._svg = document.createElementNS(SVG_NS, "svg");
+      this._svg.setAttribute("preserveAspectRatio", "xMidYMid meet");
+      this._svg.addEventListener("pointerdown", (ev) => this._dragStart(ev));
+      this._svg.addEventListener("pointermove", (ev) => this._dragMove(ev));
+      this._svg.addEventListener("pointerup", (ev) => this._dragEnd(ev));
+      this._svg.addEventListener("pointercancel", () => { this._drag = null; this._renderZones(); });
+      mapContainer.appendChild(this._svg);
     }
     // The integration rotates the camera's access token whenever the map or
     // the robot's position changes, so a new entity_picture means a new image.
@@ -467,7 +507,9 @@ class NarwalVacuumCard extends HTMLElement {
       btn.innerHTML = `${ICON("mdi:play")} Resume`;
     } else {
       const count = this._selectedRooms.size;
-      const label = count > 0 ? `Start (${count} room${count > 1 ? "s" : ""})` : "Start all";
+      const zones = this._zones.length;
+      const label = zones > 0 ? `Start (${zones} zone${zones > 1 ? "s" : ""})`
+        : count > 0 ? `Start (${count} room${count > 1 ? "s" : ""})` : "Start all";
       btn.innerHTML = `${ICON("mdi:play")} ${label}`;
     }
   }
@@ -496,6 +538,8 @@ class NarwalVacuumCard extends HTMLElement {
     const attrs = this._hass?.states[this._config.entity]?.attributes || {};
     const noGo = new Set((attrs.no_go_rooms || []).map(Number));
     this._selectedRooms = new Set(Object.keys(attrs.rooms || {}).map(Number).filter((r) => !noGo.has(r)));
+    this._zones = [];
+    this._renderZones();
     this._update();
   }
 
@@ -527,7 +571,18 @@ class NarwalVacuumCard extends HTMLElement {
       return;
     }
     const roomIds = [...this._selectedRooms];
-    if (roomIds.length > 0) {
+    if (this._zones.length > 0) {
+      // Keep the zones if the integration rejects the request (HA shows the error).
+      this._hass.callService("vacuum", "send_command", {
+        entity_id: this._config.entity,
+        command: "clean_zones",
+        params: { zones: this._zones, mode: this._selectedMode },
+      }).then(() => {
+        this._zones = [];
+        this._setDrawing(false);
+        this._renderZones();
+      }, () => {});
+    } else if (roomIds.length > 0) {
       this._hass.callService("vacuum", "send_command", {
         entity_id: this._config.entity,
         command: "clean_rooms",
@@ -536,6 +591,79 @@ class NarwalVacuumCard extends HTMLElement {
     } else {
       this._syncModeEntity();
       this._vacuum("start");
+    }
+  }
+
+  /* --- Zones ----------------------------------------------------- */
+
+  _toggleDrawing() {
+    this._setDrawing(!this._drawing);
+  }
+
+  _setDrawing(on) {
+    this._drawing = on;
+    this.shadowRoot.querySelector(".map-container").classList.toggle("drawing", on);
+    this.shadowRoot.getElementById("draw-zone").textContent = on ? "Done" : "Draw zone";
+  }
+
+  /** Pointer event -> [fx, fy] fractions of the map image, clamped to it. */
+  _fraction(ev) {
+    const vb = this._svg.viewBox.baseVal;
+    if (!vb || !vb.width) return null;
+    const pt = this._svg.createSVGPoint();
+    pt.x = ev.clientX;
+    pt.y = ev.clientY;
+    const p = pt.matrixTransform(this._svg.getScreenCTM().inverse());
+    const clamp = (v) => Math.min(1, Math.max(0, v));
+    return [clamp(p.x / vb.width), clamp(p.y / vb.height)];
+  }
+
+  _dragStart(ev) {
+    if (!this._drawing || !ev.isPrimary || ev.button !== 0) return;
+    const start = this._fraction(ev);
+    if (!start) return;
+    ev.preventDefault();
+    this._svg.setPointerCapture(ev.pointerId);
+    this._drag = { start, end: start };
+  }
+
+  _dragMove(ev) {
+    if (!this._drag) return;
+    this._drag.end = this._fraction(ev) || this._drag.end;
+    this._renderZones();
+  }
+
+  _dragEnd(ev) {
+    if (!this._drag) return;
+    const [x1, y1] = this._drag.start;
+    const [x2, y2] = this._fraction(ev) || this._drag.end;
+    this._drag = null;
+    // Ignore taps: a zone needs some size (~2% of the map each way).
+    if (Math.abs(x2 - x1) > 0.02 && Math.abs(y2 - y1) > 0.02) {
+      this._zones.push([Math.min(x1, x2), Math.min(y1, y2), Math.max(x1, x2), Math.max(y1, y2)]);
+      this._selectedRooms.clear();
+      this._update();
+    }
+    this._renderZones();
+  }
+
+  _renderZones() {
+    this._updateStartButton();
+    const svg = this._svg;
+    if (!svg) return;
+    const vb = svg.viewBox.baseVal;
+    svg.innerHTML = "";
+    if (!vb || !vb.width) return;
+    const rects = [...this._zones];
+    if (this._drag) rects.push([...this._drag.start, ...this._drag.end]);
+    for (const [x1, y1, x2, y2] of rects) {
+      const r = document.createElementNS(SVG_NS, "rect");
+      r.setAttribute("class", "zone");
+      r.setAttribute("x", Math.min(x1, x2) * vb.width);
+      r.setAttribute("y", Math.min(y1, y2) * vb.height);
+      r.setAttribute("width", Math.abs(x2 - x1) * vb.width);
+      r.setAttribute("height", Math.abs(y2 - y1) * vb.height);
+      svg.appendChild(r);
     }
   }
 
@@ -552,7 +680,7 @@ window.customCards = window.customCards || [];
 if (!window.customCards.find((c) => c.type === "narwal-vacuum-card")) window.customCards.push({
   type: "narwal-vacuum-card",
   name: "Narwal Vacuum",
-  description: "Control your Narwal vacuum: rooms, cleaning mode, suction, mop wetness, map and dock actions",
+  description: "Control your Narwal vacuum: rooms, custom zones, cleaning mode, suction, mop wetness, map and dock actions",
   preview: true,
   documentationURL: "https://github.com/nadavbau/narwal-integration",
 });

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import ssl
 import threading
 import time
@@ -727,8 +728,13 @@ class NarwalClient:
         fan_level: FanLevel | None = None,
         mop_humidity: MopHumidity | None = None,
         passes: int = 1,
+        zones: list[tuple[float, float, float, float]] | None = None,
     ) -> bytes:
-        """Encode a StartClean_Request: one CleanItem per room, in order."""
+        """Encode a StartClean_Request: one CleanItem per room, then per zone.
+
+        ``zones`` are rectangles ``(x1, y1, x2, y2)`` in map coordinates (grid
+        cells, the frame robot poses use).
+        """
         fan = fan_level or self.state.fan_level or FanLevel.NORMAL
         mop = mop_humidity or self.state.mop_humidity or MopHumidity.NORMAL
         vacuum = mode in (CleanMode.VACUUM_ONLY, CleanMode.VACUUM_AND_MOP, CleanMode.VACUUM_THEN_MOP)
@@ -740,18 +746,27 @@ class NarwalClient:
             CleanMode.VACUUM_AND_MOP: {"sweepMopSyncTime": passes},
             CleanMode.VACUUM_THEN_MOP: {"sweepTime": passes, "mopTime": passes},
         }[mode]
-        items = []
-        for order, room_id in enumerate(room_ids, start=1):
-            items.append({
-                "zone": {"zoneType": "ZONE_TYPE_ROOM", "zoneId": room_id},
-                "param": {
-                    "mode": CLEAN_MODE_LABEL[mode],
-                    "fanLevel": fan.value if vacuum else None,
-                    "mopHumidity": mop.value if mopping else None,
-                    **times,
-                },
-                "order": order,
+        param = {
+            "mode": CLEAN_MODE_LABEL[mode],
+            "fanLevel": fan.value if vacuum else None,
+            "mopHumidity": mop.value if mopping else None,
+            **times,
+        }
+        zone_opts: list[dict[str, Any]] = [
+            {"zoneType": "ZONE_TYPE_ROOM", "zoneId": room_id} for room_id in room_ids
+        ]
+        for zone_id, (x1, y1, x2, y2) in enumerate(zones or [], start=1):
+            # ponytail: same corners for selection and cleaning bounds; the
+            # app's exact use of the two isn't live-verified yet.
+            corners = _rect_corners(x1, y1, x2, y2)
+            zone_opts.append({
+                "zoneType": "ZONE_TYPE_ZONE", "zoneId": zone_id,
+                "selectionBounds": corners, "cleaningBounds": corners,
             })
+        items = [
+            {"zone": zone, "param": param, "order": order}
+            for order, zone in enumerate(zone_opts, start=1)
+        ]
         task: dict[str, Any] = {"items": items, "taskType": CLEAN_MODE_TASK_TYPE[mode]}
         # The robot rejects a clean task without a map id (seen live). Prefer
         # the loaded map's id, else the one the robot reports in its status.
@@ -783,6 +798,24 @@ class NarwalClient:
         if not room_ids:
             raise NarwalCommandError("Cannot start: no rooms known yet (map not loaded)")
         request = self.build_clean_request(room_ids, mode, fan_level, mop_humidity, passes)
+        return await self.send_command(TOPIC_CMD_START_CLEAN, request)
+
+    async def clean_zones(
+        self,
+        zones: list[tuple[float, float, float, float]],
+        mode: CleanMode = CleanMode.VACUUM_AND_MOP,
+        fan_level: FanLevel | None = None,
+        mop_humidity: MopHumidity | None = None,
+        passes: int = 1,
+    ) -> CommandResponse:
+        """Clean rectangles ``(x1, y1, x2, y2)`` given in map coordinates."""
+        if not zones:
+            raise NarwalCommandError("Cannot start: no zones given")
+        if self.probably_asleep():
+            await self.wake()
+        if self.state.map is None:
+            await self.fetch_rooms()
+        request = self.build_clean_request([], mode, fan_level, mop_humidity, passes, zones)
         return await self.send_command(TOPIC_CMD_START_CLEAN, request)
 
     # ------------------------------------------------------------------
@@ -861,6 +894,21 @@ class NarwalClient:
             client.loop_stop()
             client.disconnect()
         return discovered
+
+
+def _rect_corners(x1: float, y1: float, x2: float, y2: float) -> list[dict[str, int]]:
+    """Rectangle -> its four grid corners, counter-clockwise from bottom-left.
+
+    Corners are the outermost cell centres inside the rectangle (at least one
+    cell, for a rectangle thinner than a cell).
+    """
+    left, bottom = math.ceil(min(x1, x2)), math.ceil(min(y1, y2))
+    right = max(left, math.floor(max(x1, x2)))
+    top = max(bottom, math.floor(max(y1, y2)))
+    return [
+        {"x": left, "y": bottom}, {"x": right, "y": bottom},
+        {"x": right, "y": top}, {"x": left, "y": top},
+    ]
 
 
 _FAN_LABELS = {

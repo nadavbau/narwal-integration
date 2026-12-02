@@ -393,6 +393,18 @@ Live-verified. The robot answers
 (§6.3) — skip those for a whole-house clean. Not yet live-verified: MOP /
 SWEEP_MOP_SYNC / SWEEP_THEN_MOP modes and `FAN_LEVEL_SUPER` inside a task.
 
+### 5.7 Zone (rectangle) cleaning
+
+Same request, one `CleanItem` per rectangle with
+`zone = {zoneType: ZONE_TYPE_ZONE, zoneId: 1.., selectionBounds, cleaningBounds}`;
+both bounds are the four corners (`GridPoint {x, y}`, int32) counter-clockwise
+from bottom-left, in the same grid-cell frame as robot poses (§6.2, border
+offset included). **Not yet live-verified**: whether the robot expects that
+frame (vs. border-relative pixels) and how the app fills the two bounds
+differently. `vacuum.send_command` → `clean_zones` takes rectangles as
+fractions of the map camera image; `map_renderer.image_to_grid` undoes the
+render's flip, rotation and margin.
+
 ## 6. Map
 
 ### 6.1 `GetMap_Response.map` = `StaticMapPayload`
