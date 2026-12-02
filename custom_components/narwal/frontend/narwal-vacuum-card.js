@@ -1,4 +1,4 @@
-const CARD_VERSION = "2.1.0";
+const CARD_VERSION = "2.3.0";
 const SVG_NS = "http://www.w3.org/2000/svg";
 
 const MODES = [
@@ -97,6 +97,7 @@ class NarwalVacuumCard extends HTMLElement {
     this._zones = []; // [x1, y1, x2, y2] as fractions of the map image
     this._drawing = false;
     this._drag = null;
+    this._selected = null; // index of the zone being edited
     this._selectedMode = "Vacuum & Mop";
     this._initialized = false;
     this._mapPicture = null;
@@ -198,6 +199,16 @@ class NarwalVacuumCard extends HTMLElement {
             pointer-events: none; }
           .map-container.drawing svg { pointer-events: auto; cursor: crosshair; touch-action: none; }
           .map-container.drawing { outline: 2px dashed var(--primary); outline-offset: -2px; }
+          .zone.selected { fill: rgba(3, 169, 244, 0.4); stroke-dasharray: 6 4; }
+          .zone { cursor: pointer; }
+          .zone-fit { fill: rgba(3, 169, 244, 0.45); stroke: var(--primary); stroke-width: 1.5;
+            vector-effect: non-scaling-stroke; pointer-events: none; }
+          .zone.empty { fill: rgba(219, 68, 55, 0.2); stroke: var(--error-color, #db4437); stroke-dasharray: 4 3; }
+          .handle.move { fill: var(--primary); cursor: move; }
+          .handle { stroke: #fff; stroke-width: 2; vector-effect: non-scaling-stroke; }
+          .handle.resize { fill: var(--primary); cursor: nwse-resize; }
+          .handle.delete { fill: var(--error-color, #db4437); cursor: pointer; }
+          .cross { stroke: #fff; stroke-width: 2; vector-effect: non-scaling-stroke; pointer-events: none; }
           .zone { fill: rgba(3, 169, 244, 0.25); stroke: var(--primary); stroke-width: 2;
             vector-effect: non-scaling-stroke; }
           .map-container .no-map { color: var(--secondary-text-color); font-size: 0.85em; }
@@ -274,7 +285,7 @@ class NarwalVacuumCard extends HTMLElement {
     root.getElementById("select-all").addEventListener("click", () => this._selectAll());
     root.getElementById("select-none").addEventListener("click", () => this._selectNone());
     root.getElementById("draw-zone").addEventListener("click", () => this._toggleDrawing());
-    root.getElementById("clear-zones").addEventListener("click", () => { this._zones = []; this._renderZones(); });
+    root.getElementById("clear-zones").addEventListener("click", () => { this._zones = []; this._selected = null; this._renderZones(); });
     this._buildModes();
     this._buildActions();
   }
@@ -566,6 +577,13 @@ class NarwalVacuumCard extends HTMLElement {
       this._vacuum("pause");
       return;
     }
+    // dry_run: true in the card config only builds zone requests (event
+    // narwal_zone_dry_run) and never starts the robot.
+    const dryRun = this._config.dry_run === true;
+    if (dryRun && this._zones.length === 0) {
+      window.alert("Dry run mode: draw a zone; nothing starts from this card.");
+      return;
+    }
     if (entity.state === "paused") {
       this._vacuum("start"); // the integration resumes a paused task
       return;
@@ -576,8 +594,10 @@ class NarwalVacuumCard extends HTMLElement {
       this._hass.callService("vacuum", "send_command", {
         entity_id: this._config.entity,
         command: "clean_zones",
-        params: { zones: this._zones, mode: this._selectedMode },
+        params: { zones: this._zones, mode: this._selectedMode,
+          ...(dryRun ? { dry_run: true } : {}) },
       }).then(() => {
+        if (dryRun) { window.alert("Dry run sent: nothing started."); return; }
         this._zones = [];
         this._setDrawing(false);
         this._renderZones();
@@ -604,6 +624,8 @@ class NarwalVacuumCard extends HTMLElement {
     this._drawing = on;
     this.shadowRoot.querySelector(".map-container").classList.toggle("drawing", on);
     this.shadowRoot.getElementById("draw-zone").textContent = on ? "Done" : "Draw zone";
+    if (!on) this._selected = null;
+    this._renderZones();
   }
 
   /** Pointer event -> [fx, fy] fractions of the map image, clamped to it. */
@@ -618,31 +640,73 @@ class NarwalVacuumCard extends HTMLElement {
     return [clamp(p.x / vb.width), clamp(p.y / vb.height)];
   }
 
+  // Drawing mode: drag on empty map = new zone; tap a zone = select it;
+  // handles of the selected zone: move bottom-left, resize bottom-right, delete top-right.
   _dragStart(ev) {
     if (!this._drawing || !ev.isPrimary || ev.button !== 0) return;
     const start = this._fraction(ev);
     if (!start) return;
     ev.preventDefault();
     this._svg.setPointerCapture(ev.pointerId);
-    this._drag = { start, end: start };
+    const role = ev.target?.dataset?.role;
+    const index = Number(ev.target?.dataset?.index);
+    if (role === "delete") {
+      this._zones.splice(index, 1);
+      this._selected = null;
+      this._update();
+      this._renderZones();
+      return;
+    }
+    if (role === "select") {
+      this._selected = index;
+      this._renderZones();
+      return;
+    }
+    if (role === "move" || role === "resize") {
+      this._selected = index;
+      this._drag = { kind: role, index, start, orig: [...this._zones[index]] };
+      this._renderZones();
+      return;
+    }
+    this._selected = null;
+    this._drag = { kind: "new", start, end: start };
+    this._renderZones();
   }
 
   _dragMove(ev) {
     if (!this._drag) return;
-    this._drag.end = this._fraction(ev) || this._drag.end;
+    const p = this._fraction(ev);
+    if (!p) return;
+    const d = this._drag;
+    if (d.kind === "new") {
+      d.end = p;
+    } else if (d.kind === "move") {
+      const [x1, y1, x2, y2] = d.orig;
+      // Keep the whole zone on the map image.
+      const dx = Math.min(1 - x2, Math.max(-x1, p[0] - d.start[0]));
+      const dy = Math.min(1 - y2, Math.max(-y1, p[1] - d.start[1]));
+      this._zones[d.index] = [x1 + dx, y1 + dy, x2 + dx, y2 + dy];
+    } else if (d.kind === "resize") {
+      const [x1, y1] = d.orig;
+      this._zones[d.index] = [x1, y1, Math.max(x1 + 0.02, p[0]), Math.max(y1 + 0.02, p[1])];
+    }
     this._renderZones();
   }
 
   _dragEnd(ev) {
-    if (!this._drag) return;
-    const [x1, y1] = this._drag.start;
-    const [x2, y2] = this._fraction(ev) || this._drag.end;
+    const d = this._drag;
+    if (!d) return;
     this._drag = null;
-    // Ignore taps: a zone needs some size (~2% of the map each way).
-    if (Math.abs(x2 - x1) > 0.02 && Math.abs(y2 - y1) > 0.02) {
-      this._zones.push([Math.min(x1, x2), Math.min(y1, y2), Math.max(x1, x2), Math.max(y1, y2)]);
-      this._selectedRooms.clear();
-      this._update();
+    if (d.kind === "new") {
+      const [x1, y1] = d.start;
+      const [x2, y2] = this._fraction(ev) || d.end;
+      // Ignore taps: a zone needs some size (~2% of the map each way).
+      if (Math.abs(x2 - x1) > 0.02 && Math.abs(y2 - y1) > 0.02) {
+        this._zones.push([Math.min(x1, x2), Math.min(y1, y2), Math.max(x1, x2), Math.max(y1, y2)]);
+        this._selected = this._zones.length - 1;
+        this._selectedRooms.clear();
+        this._update();
+      }
     }
     this._renderZones();
   }
@@ -654,17 +718,66 @@ class NarwalVacuumCard extends HTMLElement {
     const vb = svg.viewBox.baseVal;
     svg.innerHTML = "";
     if (!vb || !vb.width) return;
-    const rects = [...this._zones];
-    if (this._drag) rects.push([...this._drag.start, ...this._drag.end]);
-    for (const [x1, y1, x2, y2] of rects) {
-      const r = document.createElementNS(SVG_NS, "rect");
-      r.setAttribute("class", "zone");
-      r.setAttribute("x", Math.min(x1, x2) * vb.width);
-      r.setAttribute("y", Math.min(y1, y2) * vb.height);
-      r.setAttribute("width", Math.abs(x2 - x1) * vb.width);
-      r.setAttribute("height", Math.abs(y2 - y1) * vb.height);
-      svg.appendChild(r);
+    const el = (tag, attrs) => {
+      const node = document.createElementNS(SVG_NS, tag);
+      for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+      svg.appendChild(node);
+      return node;
+    };
+    const r = 0.03 * Math.max(vb.width, vb.height); // handle radius, image px
+    // What will really be cleaned (floor only, dock left out),
+    // asked to the integration; drawn darker inside each zone.
+    const key = JSON.stringify(this._zones);
+    if (!this._drag && this._fit?.key !== key) this._requestFit(key);
+    const fit = !this._drag && this._fit?.key === key ? this._fit.zones : null;
+    const rects = this._zones.map((z, i) => [z, i]);
+    if (this._drag?.kind === "new") rects.push([[...this._drag.start, ...this._drag.end], null]);
+    for (const [[x1, y1, x2, y2], i] of rects) {
+      const left = Math.min(x1, x2) * vb.width, top = Math.min(y1, y2) * vb.height;
+      const right = Math.max(x1, x2) * vb.width, bottom = Math.max(y1, y2) * vb.height;
+      const selected = this._drawing && i !== null && i === this._selected;
+      const empty = fit && i !== null && fit[i] === null;
+      el("rect", {
+        class: `zone${selected ? " selected" : ""}${empty ? " empty" : ""}`, x: left, y: top,
+        width: right - left, height: bottom - top,
+        ...(i !== null ? { "data-role": "select", "data-index": i } : {}),
+      });
+      if (fit && i !== null && fit[i]) {
+        const [fx1, fy1, fx2, fy2] = fit[i];
+        el("rect", {
+          class: "zone-fit", x: fx1 * vb.width, y: fy1 * vb.height,
+          width: (fx2 - fx1) * vb.width, height: (fy2 - fy1) * vb.height,
+        });
+      }
+      if (!selected) continue;
+      const k = r * 0.45;
+      el("circle", { class: "handle move", cx: left, cy: bottom, r, "data-role": "move", "data-index": i });
+      el("path", { class: "cross", d: `M${left - k} ${bottom}H${left + k}M${left} ${bottom - k}V${bottom + k}` });
+      el("circle", { class: "handle resize", cx: right, cy: bottom, r, "data-role": "resize", "data-index": i });
+      el("path", { class: "cross", d: `M${right - k} ${bottom - k}L${right + k} ${bottom + k}` });
+      el("circle", { class: "handle delete", cx: right, cy: top, r, "data-role": "delete", "data-index": i });
+      el("path", { class: "cross", d: `M${right - k} ${top - k}L${right + k} ${top + k}M${right + k} ${top - k}L${right - k} ${top + k}` });
     }
+  }
+
+  async _requestFit(key) {
+    if (this._fitPending === key) return;
+    this._fitPending = key;
+    let zones = null;
+    if (this._zones.length) {
+      try {
+        const res = await this._hass.callWS({
+          type: "narwal/fit_zones", entity_id: this._config.entity, zones: this._zones,
+        });
+        zones = res.zones;
+      } catch (err) {
+        zones = null; // integration without fit_zones: show the drawn zones only
+      }
+    }
+    if (this._fitPending !== key) return;
+    this._fitPending = null;
+    this._fit = { key, zones };
+    if (JSON.stringify(this._zones) === key) this._renderZones();
   }
 
   _vacuum(service) {

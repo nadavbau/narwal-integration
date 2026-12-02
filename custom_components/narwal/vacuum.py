@@ -20,6 +20,7 @@ from .coordinator import NarwalCoordinator
 from .entity import NarwalEntity
 from .narwal_client import CleanMode, FanLevel, MopHumidity
 from .narwal_client.map_renderer import image_to_grid
+from .narwal_client.zones import cells_of, fit_zone
 from .narwal_client.models import (
     ACTIVITY_CLEANING,
     ACTIVITY_DOCKED,
@@ -216,7 +217,8 @@ class NarwalVacuum(NarwalEntity, StateVacuumEntity):
         clean_zones  params: zones: [[x1, y1, x2, y2], ...] as fractions (0-1)
                      of the map camera image from its top-left corner, plus
                      the same optional mode / fan_speed / mop_humidity /
-                     passes as clean_rooms
+                     passes as clean_rooms; each zone is shrunk to the floor
+                     and kept off the dock; dry_run: true only logs the request
         wash_mop | dry_mop | wash_and_dry_mop | empty_dustbin
         """
         p = params if isinstance(params, dict) else {}
@@ -226,7 +228,7 @@ class NarwalVacuum(NarwalEntity, StateVacuumEntity):
                 raise ServiceValidationError("clean_rooms needs params.rooms (a list of room ids)")
             await self._clean_rooms([int(r) for r in rooms], **_clean_options(p))
         elif command == "clean_zones":
-            await self._clean_zones(p.get("zones") or [], **_clean_options(p))
+            await self._clean_zones(p.get("zones") or [], dry_run=bool(p.get("dry_run")), **_clean_options(p))
         elif command in _SIMPLE_COMMANDS:
             await self._run(getattr(self.coordinator.client, _SIMPLE_COMMANDS[command])())
         else:
@@ -235,7 +237,7 @@ class NarwalVacuum(NarwalEntity, StateVacuumEntity):
                 f"{', '.join(_SIMPLE_COMMANDS)}"
             )
 
-    async def _clean_zones(self, zones: list[Any], **options: Any) -> None:
+    async def _clean_zones(self, zones: list[Any], dry_run: bool = False, **options: Any) -> None:
         """Clean rectangles drawn on the map image (fractions of its size)."""
         if not zones:
             raise ServiceValidationError("clean_zones needs params.zones: [[x1, y1, x2, y2], ...]")
@@ -259,14 +261,28 @@ class NarwalVacuum(NarwalEntity, StateVacuumEntity):
                 raise ServiceValidationError(
                     f"Bad zone {zone!r}; corners are fractions (0-1) of the map image and must differ"
                 )
-            rects.append((*image_to_grid(snapshot, x1, y1), *image_to_grid(snapshot, x2, y2)))
-        await self._run(self.coordinator.client.clean_zones(
-            rects,
-            mode=options["mode"] or self.coordinator.selected_clean_mode,
-            fan_level=options["fan"],
-            mop_humidity=options["mop"],
-            passes=options["passes"] or self.coordinator.clean_passes,
-        ))
+            # Shrunk to the floor and kept off the dock (the robot refuses a zone
+            # with the dock inside); the card previews this via narwal/fit_zones.
+            fitted = fit_zone(snapshot, cells_of(*image_to_grid(snapshot, x1, y1), *image_to_grid(snapshot, x2, y2)))
+            if fitted is None:
+                raise ServiceValidationError(f"Zone {zone!r} has no floor to clean (outside the map, or only the dock)")
+            rects.append(tuple(float(v) for v in fitted))
+        kwargs = {
+            "mode": options["mode"] or self.coordinator.selected_clean_mode,
+            "fan_level": options["fan"],
+            "mop_humidity": options["mop"],
+            "passes": options["passes"] or self.coordinator.clean_passes,
+        }
+        if dry_run:
+            # Build the request without sending it: logged and fired as narwal_zone_dry_run.
+            from .narwal_client.proto import decode
+            request = self.coordinator.client.build_clean_request([], zones=rects, **kwargs)
+            data = {"zones": [list(map(float, z)) for z in zones], "rects": [list(r) for r in rects],
+                    "task": decode("StartClean_Request", request).get("task", {})}
+            _LOGGER.warning("clean_zones dry run, nothing sent: %s", data)
+            self.hass.bus.async_fire("narwal_zone_dry_run", data)
+            return
+        await self._run(self.coordinator.client.clean_zones(rects, **kwargs))
         await self.coordinator.async_request_refresh()
 
 

@@ -756,12 +756,13 @@ class NarwalClient:
             {"zoneType": "ZONE_TYPE_ROOM", "zoneId": room_id} for room_id in room_ids
         ]
         for zone_id, (x1, y1, x2, y2) in enumerate(zones or [], start=1):
-            # ponytail: same corners for selection and cleaning bounds; the
-            # app's exact use of the two isn't live-verified yet.
-            corners = _rect_corners(x1, y1, x2, y2)
+            # Same format as the official app (read from its request, 2 Dec 2026):
+            # selectionBounds = the 4 corners, cleaningBounds = every cell of
+            # the outline, both clockwise from the top-left corner.
+            corners, outline = _rect_bounds(x1, y1, x2, y2)
             zone_opts.append({
                 "zoneType": "ZONE_TYPE_ZONE", "zoneId": zone_id,
-                "selectionBounds": corners, "cleaningBounds": corners,
+                "selectionBounds": corners, "cleaningBounds": outline,
             })
         items = [
             {"zone": zone, "param": param, "order": order}
@@ -896,19 +897,30 @@ class NarwalClient:
         return discovered
 
 
-def _rect_corners(x1: float, y1: float, x2: float, y2: float) -> list[dict[str, int]]:
-    """Rectangle -> its four grid corners, counter-clockwise from bottom-left.
+def _rect_bounds(
+    x1: float, y1: float, x2: float, y2: float,
+) -> tuple[list[dict[str, int]], list[dict[str, int]]]:
+    """Rectangle in grid cells -> (4 corners, outline cells), as the app sends them.
 
-    Corners are the outermost cell centres inside the rectangle (at least one
-    cell, for a rectangle thinner than a cell).
+    Both run clockwise from the top-left corner (y grows upwards). Corners are
+    the outermost cell centres inside the rectangle (at least one cell).
     """
     left, bottom = math.ceil(min(x1, x2)), math.ceil(min(y1, y2))
     right = max(left, math.floor(max(x1, x2)))
     top = max(bottom, math.floor(max(y1, y2)))
-    return [
-        {"x": left, "y": bottom}, {"x": right, "y": bottom},
-        {"x": right, "y": top}, {"x": left, "y": top},
+    corners = [
+        {"x": left, "y": top}, {"x": right, "y": top},
+        {"x": right, "y": bottom}, {"x": left, "y": bottom},
     ]
+    outline: list[tuple[int, int]] = [(x, top) for x in range(left, right + 1)]
+    outline += [(right, y) for y in range(top - 1, bottom - 1, -1)]
+    if top > bottom:
+        outline += [(x, bottom) for x in range(right - 1, left - 1, -1)]
+    if right > left:
+        outline += [(left, y) for y in range(bottom + 1, top)]
+    seen: set[tuple[int, int]] = set()
+    cells = [c for c in outline if not (c in seen or seen.add(c))]
+    return corners, [{"x": x, "y": y} for x, y in cells]
 
 
 _FAN_LABELS = {
