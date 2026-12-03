@@ -13,10 +13,10 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryNotReady
 
-from .zone_ws import async_register as async_register_zone_ws
 from .const import DOMAIN, PLATFORMS
 from .coordinator import NarwalCoordinator
 from .narwal_client import NarwalConnectionError
+from .zone_ws import async_register as async_register_zone_ws
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -48,9 +48,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: NarwalConfigEntry) -> bo
 
     entry.runtime_data = coordinator
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
-    if not hass.data.setdefault(f"{DOMAIN}_zone_ws", False):
-        async_register_zone_ws(hass)
-        hass.data[f"{DOMAIN}_zone_ws"] = True
+    async_register_zone_ws(hass)  # registering again just replaces the handler
     return True
 
 

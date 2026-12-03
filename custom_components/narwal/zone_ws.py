@@ -1,4 +1,4 @@
-"""Websocket command narwal/fit_zones .
+"""Websocket command narwal/fit_zones.
 
 The card sends the zones as drawn (fractions of the live map image) and gets
 back what will really be cleaned: each zone shrunk to the floor and kept off
@@ -17,8 +17,7 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
 
 from .const import DOMAIN
-from .narwal_client.map_renderer import image_to_grid
-from .narwal_client.zones import cells_of, fit_zone, rect_to_image
+from .narwal_client.zones import fit_image_zone, rect_to_image
 
 _FRACTION = vol.All(vol.Coerce(float), vol.Range(min=0, max=1))
 
@@ -45,10 +44,10 @@ def _fit_zones(hass: HomeAssistant, connection: websocket_api.ActiveConnection, 
     if snapshot is None:
         # No map yet is not "no floor": clean_zones would wake the robot and
         # load it. null makes the card show the zones as drawn.
-        connection.send_result(msg["id"], {"map_id": None, "zones": None})
+        connection.send_result(msg["id"], {"zones": None})
         return
     out = []
-    for x1, y1, x2, y2 in msg["zones"]:
-        fitted = fit_zone(snapshot, cells_of(*image_to_grid(snapshot, x1, y1), *image_to_grid(snapshot, x2, y2)))
+    for zone in msg["zones"]:
+        fitted = fit_image_zone(snapshot, *zone)
         out.append(rect_to_image(snapshot, fitted) if fitted else None)
-    connection.send_result(msg["id"], {"map_id": snapshot.map_id, "zones": out})
+    connection.send_result(msg["id"], {"zones": out})

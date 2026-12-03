@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import math
 import ssl
 import threading
 import time
@@ -728,12 +727,12 @@ class NarwalClient:
         fan_level: FanLevel | None = None,
         mop_humidity: MopHumidity | None = None,
         passes: int = 1,
-        zones: list[tuple[float, float, float, float]] | None = None,
+        zones: list[tuple[int, int, int, int]] | None = None,
     ) -> bytes:
         """Encode a StartClean_Request: one CleanItem per room, then per zone.
 
-        ``zones`` are rectangles ``(x1, y1, x2, y2)`` in map coordinates (grid
-        cells, the frame robot poses use).
+        ``zones`` are rectangles ``(left, bottom, right, top)`` in grid cells,
+        inclusive, in the frame robot poses use.
         """
         fan = fan_level or self.state.fan_level or FanLevel.NORMAL
         mop = mop_humidity or self.state.mop_humidity or MopHumidity.NORMAL
@@ -755,11 +754,11 @@ class NarwalClient:
         zone_opts: list[dict[str, Any]] = [
             {"zoneType": "ZONE_TYPE_ROOM", "zoneId": room_id} for room_id in room_ids
         ]
-        for zone_id, (x1, y1, x2, y2) in enumerate(zones or [], start=1):
+        for zone_id, rect in enumerate(zones or [], start=1):
             # Same format as the official app (read from its request, 2 Dec 2026):
             # selectionBounds = the 4 corners, cleaningBounds = every cell of
             # the outline, both clockwise from the top-left corner.
-            corners, outline = _rect_bounds(x1, y1, x2, y2)
+            corners, outline = _rect_bounds(*rect)
             zone_opts.append({
                 "zoneType": "ZONE_TYPE_ZONE", "zoneId": zone_id,
                 "selectionBounds": corners, "cleaningBounds": outline,
@@ -803,19 +802,15 @@ class NarwalClient:
 
     async def clean_zones(
         self,
-        zones: list[tuple[float, float, float, float]],
+        zones: list[tuple[int, int, int, int]],
         mode: CleanMode = CleanMode.VACUUM_AND_MOP,
         fan_level: FanLevel | None = None,
         mop_humidity: MopHumidity | None = None,
         passes: int = 1,
     ) -> CommandResponse:
-        """Clean rectangles ``(x1, y1, x2, y2)`` given in map coordinates."""
+        """Clean rectangles ``(left, bottom, right, top)`` given in grid cells."""
         if not zones:
             raise NarwalCommandError("Cannot start: no zones given")
-        if self.probably_asleep():
-            await self.wake()
-        if self.state.map is None:
-            await self.fetch_rooms()
         request = self.build_clean_request([], mode, fan_level, mop_humidity, passes, zones)
         return await self.send_command(TOPIC_CMD_START_CLEAN, request)
 
@@ -898,16 +893,12 @@ class NarwalClient:
 
 
 def _rect_bounds(
-    x1: float, y1: float, x2: float, y2: float,
+    left: int, bottom: int, right: int, top: int,
 ) -> tuple[list[dict[str, int]], list[dict[str, int]]]:
-    """Rectangle in grid cells -> (4 corners, outline cells), as the app sends them.
+    """Inclusive cell rectangle -> (4 corners, outline cells), as the app sends them.
 
-    Both run clockwise from the top-left corner (y grows upwards). Corners are
-    the outermost cell centres inside the rectangle (at least one cell).
+    Both run clockwise from the top-left corner (y grows upwards).
     """
-    left, bottom = math.ceil(min(x1, x2)), math.ceil(min(y1, y2))
-    right = max(left, math.floor(max(x1, x2)))
-    top = max(bottom, math.floor(max(y1, y2)))
     corners = [
         {"x": left, "y": top}, {"x": right, "y": top},
         {"x": right, "y": bottom}, {"x": left, "y": bottom},
@@ -918,9 +909,7 @@ def _rect_bounds(
         outline += [(x, bottom) for x in range(right - 1, left - 1, -1)]
     if right > left:
         outline += [(left, y) for y in range(bottom + 1, top)]
-    seen: set[tuple[int, int]] = set()
-    cells = [c for c in outline if not (c in seen or seen.add(c))]
-    return corners, [{"x": x, "y": y} for x, y in cells]
+    return corners, [{"x": x, "y": y} for x, y in outline]
 
 
 _FAN_LABELS = {

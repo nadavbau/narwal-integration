@@ -245,8 +245,9 @@ async def test_clean_includes_map_id_without_loaded_map(hass: HomeAssistant, set
 
 
 async def test_clean_zones_command(hass: HomeAssistant, setup, robot, monkeypatch) -> None:
-    # The fake dock sits inside this zone; this test is about the request format.
-    monkeypatch.setattr("custom_components.narwal.narwal_client.zones.DOCK_MARGIN_CELLS", -1000)
+    # The fake dock is one cell left of this zone: no margin around it, so the
+    # zone stays whole. This test is about the request format.
+    monkeypatch.setattr("custom_components.narwal.narwal_client.zones.DOCK_MARGIN_CELLS", 0)
     # Fake map: 20x10 cells, border left -10 / bottom -5, rotated 90° clockwise,
     # so the image is (10 + 16) x (20 + 16) cells including the 8-cell margin.
     # Image x runs along grid y (bottom -> top), image y along grid x.

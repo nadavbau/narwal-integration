@@ -19,8 +19,7 @@ from .const import CLEAN_MODE_MAP, FAN_SPEED_LIST, FAN_SPEED_MAP, FAN_SPEED_REVE
 from .coordinator import NarwalCoordinator
 from .entity import NarwalEntity
 from .narwal_client import CleanMode, FanLevel, MopHumidity
-from .narwal_client.map_renderer import image_to_grid
-from .narwal_client.zones import cells_of, fit_zone
+from .narwal_client.zones import fit_image_zone
 from .narwal_client.models import (
     ACTIVITY_CLEANING,
     ACTIVITY_DOCKED,
@@ -247,7 +246,7 @@ class NarwalVacuum(NarwalEntity, StateVacuumEntity):
             client = self.coordinator.client
             if client.probably_asleep():
                 await self._run(client.wake())
-            await client.fetch_rooms()
+            await self._run(client.fetch_rooms())
             snapshot = self.state_data.map
         if snapshot is None:
             raise ServiceValidationError("Map not loaded yet; can't place zones")
@@ -263,10 +262,10 @@ class NarwalVacuum(NarwalEntity, StateVacuumEntity):
                 )
             # Shrunk to the floor and kept off the dock (the robot refuses a zone
             # with the dock inside); the card previews this via narwal/fit_zones.
-            fitted = fit_zone(snapshot, cells_of(*image_to_grid(snapshot, x1, y1), *image_to_grid(snapshot, x2, y2)))
+            fitted = fit_image_zone(snapshot, x1, y1, x2, y2)
             if fitted is None:
                 raise ServiceValidationError(f"Zone {zone!r} has no floor to clean (outside the map, or only the dock)")
-            rects.append(tuple(float(v) for v in fitted))
+            rects.append(fitted)
         kwargs = {
             "mode": options["mode"] or self.coordinator.selected_clean_mode,
             "fan_level": options["fan"],

@@ -199,8 +199,9 @@ class NarwalVacuumCard extends HTMLElement {
             pointer-events: none; }
           .map-container.drawing svg { pointer-events: auto; cursor: crosshair; touch-action: none; }
           .map-container.drawing { outline: 2px dashed var(--primary); outline-offset: -2px; }
+          .zone { fill: rgba(3, 169, 244, 0.25); stroke: var(--primary); stroke-width: 2;
+            vector-effect: non-scaling-stroke; cursor: pointer; }
           .zone.selected { fill: rgba(3, 169, 244, 0.4); stroke-dasharray: 6 4; }
-          .zone { cursor: pointer; }
           .zone-fit { fill: rgba(3, 169, 244, 0.45); stroke: var(--primary); stroke-width: 1.5;
             vector-effect: non-scaling-stroke; pointer-events: none; }
           .zone.empty { fill: rgba(219, 68, 55, 0.2); stroke: var(--error-color, #db4437); stroke-dasharray: 4 3; }
@@ -209,8 +210,6 @@ class NarwalVacuumCard extends HTMLElement {
           .handle.resize { fill: var(--primary); cursor: nwse-resize; }
           .handle.delete { fill: var(--error-color, #db4437); cursor: pointer; }
           .cross { stroke: #fff; stroke-width: 2; vector-effect: non-scaling-stroke; pointer-events: none; }
-          .zone { fill: rgba(3, 169, 244, 0.25); stroke: var(--primary); stroke-width: 2;
-            vector-effect: non-scaling-stroke; }
           .map-container .no-map { color: var(--secondary-text-color); font-size: 0.85em; }
           .section-label { font-size: 0.75em; font-weight: 600; text-transform: uppercase;
             letter-spacing: 0.5px; color: var(--secondary-text-color); margin-bottom: 8px; }
@@ -285,7 +284,7 @@ class NarwalVacuumCard extends HTMLElement {
     root.getElementById("select-all").addEventListener("click", () => this._selectAll());
     root.getElementById("select-none").addEventListener("click", () => this._selectNone());
     root.getElementById("draw-zone").addEventListener("click", () => this._toggleDrawing());
-    root.getElementById("clear-zones").addEventListener("click", () => { this._zones = []; this._selected = null; this._renderZones(); });
+    root.getElementById("clear-zones").addEventListener("click", () => this._clearZones());
     this._buildModes();
     this._buildActions();
   }
@@ -396,7 +395,7 @@ class NarwalVacuumCard extends HTMLElement {
         const btn = this._chip(name, () => {
           if (this._selectedRooms.has(rid)) this._selectedRooms.delete(rid);
           else this._selectedRooms.add(rid);
-          if (this._selectedRooms.size) { this._zones = []; this._renderZones(); }
+          if (this._selectedRooms.size) this._clearZones();
           btn.classList.toggle("active", this._selectedRooms.has(rid));
           this._updateStartButton();
         });
@@ -551,8 +550,7 @@ class NarwalVacuumCard extends HTMLElement {
     const attrs = this._hass?.states[this._config.entity]?.attributes || {};
     const noGo = new Set((attrs.no_go_rooms || []).map(Number));
     this._selectedRooms = new Set(Object.keys(attrs.rooms || {}).map(Number).filter((r) => !noGo.has(r)));
-    this._zones = [];
-    this._renderZones();
+    this._clearZones();
     this._update();
   }
 
@@ -579,13 +577,6 @@ class NarwalVacuumCard extends HTMLElement {
       this._vacuum("pause");
       return;
     }
-    // dry_run: true in the card config only builds zone requests (event
-    // narwal_zone_dry_run) and never starts the robot.
-    const dryRun = this._config.dry_run === true;
-    if (dryRun && this._zones.length === 0) {
-      window.alert("Dry run mode: draw a zone; nothing starts from this card.");
-      return;
-    }
     if (entity.state === "paused") {
       this._vacuum("start"); // the integration resumes a paused task
       return;
@@ -596,10 +587,8 @@ class NarwalVacuumCard extends HTMLElement {
       this._hass.callService("vacuum", "send_command", {
         entity_id: this._config.entity,
         command: "clean_zones",
-        params: { zones: this._zones, mode: this._selectedMode,
-          ...(dryRun ? { dry_run: true } : {}) },
+        params: { zones: this._zones, mode: this._selectedMode },
       }).then(() => {
-        if (dryRun) { window.alert("Dry run sent: nothing started."); return; }
         this._zones = [];
         this._setDrawing(false);
         this._renderZones();
@@ -617,6 +606,17 @@ class NarwalVacuumCard extends HTMLElement {
   }
 
   /* --- Zones ----------------------------------------------------- */
+
+  _clearZones() {
+    this._zones = [];
+    this._selected = null;
+    this._renderZones();
+  }
+
+  // The fit depends on the zones and on the map; the camera picture changes with the map.
+  _fitKey() {
+    return JSON.stringify([this._mapPicture, this._zones]);
+  }
 
   _toggleDrawing() {
     this._setDrawing(!this._drawing);
@@ -729,7 +729,7 @@ class NarwalVacuumCard extends HTMLElement {
     const r = 0.03 * Math.max(vb.width, vb.height); // handle radius, image px
     // What will really be cleaned (floor only, dock left out),
     // asked to the integration; drawn darker inside each zone.
-    const key = JSON.stringify(this._zones);
+    const key = this._fitKey();
     if (!this._drag && this._fit?.key !== key) this._requestFit(key);
     const fit = !this._drag && this._fit?.key === key ? this._fit.zones : null;
     const rects = this._zones.map((z, i) => [z, i]);
@@ -779,7 +779,7 @@ class NarwalVacuumCard extends HTMLElement {
     if (this._fitPending !== key) return;
     this._fitPending = null;
     this._fit = { key, zones };
-    if (JSON.stringify(this._zones) === key) this._renderZones();
+    if (this._fitKey() === key) this._renderZones();
   }
 
   _vacuum(service) {

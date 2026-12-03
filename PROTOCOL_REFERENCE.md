@@ -410,7 +410,7 @@ in `cleaningBounds` the robot drives to the first corner and gives up.
 
 The robot answers "cannot reach that area" for a zone with the dock inside.
 `vacuum.send_command` → `clean_zones` takes rectangles as fractions of the map
-camera image (`map_renderer.image_to_grid` undoes the render's flip, rotation
+camera image (`zones.image_to_grid` undoes the render's flip, rotation
 and margin), shrinks each to the floor it covers and cuts the dock out
 (`narwal_client/zones.py`). The websocket command `narwal/fit_zones` returns
 the same result for previews. `dry_run: true` builds and logs the request

@@ -71,6 +71,18 @@ def _decode_packed_varints(data: bytes) -> list[int]:
     return pixels
 
 
+def decode_grid(compressed: bytes) -> list[int] | None:
+    """Compressed map grid -> cell values. None if it can't be decompressed."""
+    try:
+        raw = zlib.decompress(compressed)
+    except zlib.error:
+        try:
+            raw = zlib.decompress(compressed, 47)
+        except zlib.error:
+            return None
+    return _decode_packed_varints(raw)
+
+
 def _darken(color: tuple[int, int, int], amount: int = 80) -> tuple[int, int, int]:
     return (
         max(0, color[0] - amount),
@@ -106,32 +118,6 @@ def render_snapshot(
 
 
 MARGIN_CELLS = 8  # padding render_map adds around the map, in grid cells
-
-
-def image_to_grid(snapshot, fx: float, fy: float) -> tuple[float, float]:
-    """Point on the rendered map image -> map coordinates (grid cells).
-
-    ``fx``/``fy`` are fractions (0-1) of the image width/height from the
-    top-left corner, so they don't depend on the render scale. Undoes what
-    render_map does: vertical flip, clockwise rotation, margin. The result is
-    in the same absolute frame as robot poses (border offset added back).
-    """
-    w, h = snapshot.width, snapshot.height
-    rotate = (-snapshot.rotate_angle) % 360
-    rw, rh = (h, w) if rotate in (90, 270) else (w, h)
-    x = fx * (rw + 2 * MARGIN_CELLS) - MARGIN_CELLS
-    y = fy * (rh + 2 * MARGIN_CELLS) - MARGIN_CELLS
-    if rotate == 90:
-        x, y = w - y, x
-    elif rotate == 180:
-        x, y = w - x, h - y
-    elif rotate == 270:
-        x, y = y, h - x
-    # Unflipped grid: y grows upwards from the bottom row. A pose of n sits at
-    # the centre of cell n (render_map draws it at n + 0.5), hence the - 0.5.
-    gx = min(max(x, 0.0), w) - 0.5
-    gy = min(max(h - y, 0.0), h) - 0.5
-    return gx + snapshot.left, gy + snapshot.bottom
 
 
 def _draw_markers_at(img, markers, scale: int) -> None:
@@ -184,16 +170,10 @@ def render_map(
         _LOGGER.error("Pillow is required for map rendering — pip install Pillow")
         return b""
 
-    try:
-        decompressed = zlib.decompress(compressed_grid)
-    except zlib.error:
-        try:
-            decompressed = zlib.decompress(compressed_grid, 47)
-        except zlib.error:
-            _LOGGER.warning("Could not decompress map grid (%d bytes)", len(compressed_grid))
-            return b""
-
-    pixels = _decode_packed_varints(decompressed)
+    pixels = decode_grid(compressed_grid)
+    if pixels is None:
+        _LOGGER.warning("Could not decompress map grid (%d bytes)", len(compressed_grid))
+        return b""
     expected = width * height
 
     if len(pixels) < expected:
