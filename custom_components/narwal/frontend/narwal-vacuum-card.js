@@ -480,16 +480,18 @@ class NarwalVacuumCard extends HTMLElement {
       img.onerror = () => { this._mapPicture = null; };
       // Overlay in the image's own pixels; "meet" letterboxes exactly like
       // object-fit: contain, so zones line up with the map.
+      const svg = document.createElementNS(SVG_NS, "svg");
       img.onload = () => {
+        if (this._svg !== svg) return; // map was removed while this image loaded
         const viewBox = `0 0 ${img.naturalWidth} ${img.naturalHeight}`;
         // A different image size means a new map: drawn zones no longer fit it.
-        const old = this._svg.getAttribute("viewBox");
+        const old = svg.getAttribute("viewBox");
         if (old && old !== viewBox) this._zones = [];
-        this._svg.setAttribute("viewBox", viewBox);
+        svg.setAttribute("viewBox", viewBox);
         this._renderZones();
       };
       mapContainer.appendChild(img);
-      this._svg = document.createElementNS(SVG_NS, "svg");
+      this._svg = svg;
       this._svg.setAttribute("preserveAspectRatio", "xMidYMid meet");
       this._svg.addEventListener("pointerdown", (ev) => this._dragStart(ev));
       this._svg.addEventListener("pointermove", (ev) => this._dragMove(ev));

@@ -43,7 +43,9 @@ def _fit_zones(hass: HomeAssistant, connection: websocket_api.ActiveConnection, 
         return
     snapshot = coordinator.client.state.map
     if snapshot is None:
-        connection.send_result(msg["id"], {"map_id": None, "zones": [None] * len(msg["zones"])})
+        # No map yet is not "no floor": clean_zones would wake the robot and
+        # load it. null makes the card show the zones as drawn.
+        connection.send_result(msg["id"], {"map_id": None, "zones": None})
         return
     out = []
     for x1, y1, x2, y2 in msg["zones"]:

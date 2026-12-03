@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import math
 import zlib
+from functools import lru_cache
 
 from .map_renderer import MARGIN_CELLS, _decode_packed_varints
 
@@ -25,11 +26,18 @@ def floor_mask(snapshot) -> list[list[bool]] | None:
     w, h = snapshot.width, snapshot.height
     if not snapshot.grid or w <= 0 or h <= 0:
         return None
+    return _floor_mask(snapshot.grid, w, h)
+
+
+@lru_cache(maxsize=1)
+def _floor_mask(grid: bytes, w: int, h: int) -> list[list[bool]] | None:
+    # Cached: decoding the grid is slow and runs in the event loop, once per
+    # zone and per preview. One entry is enough, a robot has one live map.
     try:
-        raw = zlib.decompress(snapshot.grid)
+        raw = zlib.decompress(grid)
     except zlib.error:
         try:
-            raw = zlib.decompress(snapshot.grid, 47)
+            raw = zlib.decompress(grid, 47)
         except zlib.error:
             return None
     cells = _decode_packed_varints(raw)
