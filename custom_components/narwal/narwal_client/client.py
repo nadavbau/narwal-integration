@@ -727,8 +727,13 @@ class NarwalClient:
         fan_level: FanLevel | None = None,
         mop_humidity: MopHumidity | None = None,
         passes: int = 1,
+        zones: list[tuple[int, int, int, int]] | None = None,
     ) -> bytes:
-        """Encode a StartClean_Request: one CleanItem per room, in order."""
+        """Encode a StartClean_Request: one CleanItem per room, then per zone.
+
+        ``zones`` are rectangles ``(left, bottom, right, top)`` in grid cells,
+        inclusive, in the frame robot poses use.
+        """
         fan = fan_level or self.state.fan_level or FanLevel.NORMAL
         mop = mop_humidity or self.state.mop_humidity or MopHumidity.NORMAL
         vacuum = mode in (CleanMode.VACUUM_ONLY, CleanMode.VACUUM_AND_MOP, CleanMode.VACUUM_THEN_MOP)
@@ -740,18 +745,28 @@ class NarwalClient:
             CleanMode.VACUUM_AND_MOP: {"sweepMopSyncTime": passes},
             CleanMode.VACUUM_THEN_MOP: {"sweepTime": passes, "mopTime": passes},
         }[mode]
-        items = []
-        for order, room_id in enumerate(room_ids, start=1):
-            items.append({
-                "zone": {"zoneType": "ZONE_TYPE_ROOM", "zoneId": room_id},
-                "param": {
-                    "mode": CLEAN_MODE_LABEL[mode],
-                    "fanLevel": fan.value if vacuum else None,
-                    "mopHumidity": mop.value if mopping else None,
-                    **times,
-                },
-                "order": order,
+        param = {
+            "mode": CLEAN_MODE_LABEL[mode],
+            "fanLevel": fan.value if vacuum else None,
+            "mopHumidity": mop.value if mopping else None,
+            **times,
+        }
+        zone_opts: list[dict[str, Any]] = [
+            {"zoneType": "ZONE_TYPE_ROOM", "zoneId": room_id} for room_id in room_ids
+        ]
+        for zone_id, rect in enumerate(zones or [], start=1):
+            # Same format as the official app (read from its request, 2 Dec 2026):
+            # selectionBounds = the 4 corners, cleaningBounds = every cell of
+            # the outline, both clockwise from the top-left corner.
+            corners, outline = _rect_bounds(*rect)
+            zone_opts.append({
+                "zoneType": "ZONE_TYPE_ZONE", "zoneId": zone_id,
+                "selectionBounds": corners, "cleaningBounds": outline,
             })
+        items = [
+            {"zone": zone, "param": param, "order": order}
+            for order, zone in enumerate(zone_opts, start=1)
+        ]
         task: dict[str, Any] = {"items": items, "taskType": CLEAN_MODE_TASK_TYPE[mode]}
         # The robot rejects a clean task without a map id (seen live). Prefer
         # the loaded map's id, else the one the robot reports in its status.
@@ -783,6 +798,20 @@ class NarwalClient:
         if not room_ids:
             raise NarwalCommandError("Cannot start: no rooms known yet (map not loaded)")
         request = self.build_clean_request(room_ids, mode, fan_level, mop_humidity, passes)
+        return await self.send_command(TOPIC_CMD_START_CLEAN, request)
+
+    async def clean_zones(
+        self,
+        zones: list[tuple[int, int, int, int]],
+        mode: CleanMode = CleanMode.VACUUM_AND_MOP,
+        fan_level: FanLevel | None = None,
+        mop_humidity: MopHumidity | None = None,
+        passes: int = 1,
+    ) -> CommandResponse:
+        """Clean rectangles ``(left, bottom, right, top)`` given in grid cells."""
+        if not zones:
+            raise NarwalCommandError("Cannot start: no zones given")
+        request = self.build_clean_request([], mode, fan_level, mop_humidity, passes, zones)
         return await self.send_command(TOPIC_CMD_START_CLEAN, request)
 
     # ------------------------------------------------------------------
@@ -861,6 +890,26 @@ class NarwalClient:
             client.loop_stop()
             client.disconnect()
         return discovered
+
+
+def _rect_bounds(
+    left: int, bottom: int, right: int, top: int,
+) -> tuple[list[dict[str, int]], list[dict[str, int]]]:
+    """Inclusive cell rectangle -> (4 corners, outline cells), as the app sends them.
+
+    Both run clockwise from the top-left corner (y grows upwards).
+    """
+    corners = [
+        {"x": left, "y": top}, {"x": right, "y": top},
+        {"x": right, "y": bottom}, {"x": left, "y": bottom},
+    ]
+    outline: list[tuple[int, int]] = [(x, top) for x in range(left, right + 1)]
+    outline += [(right, y) for y in range(top - 1, bottom - 1, -1)]
+    if top > bottom:
+        outline += [(x, bottom) for x in range(right - 1, left - 1, -1)]
+    if right > left:
+        outline += [(left, y) for y in range(bottom + 1, top)]
+    return corners, [{"x": x, "y": y} for x, y in outline]
 
 
 _FAN_LABELS = {

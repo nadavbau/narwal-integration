@@ -393,6 +393,30 @@ Live-verified. The robot answers
 (§6.3) — skip those for a whole-house clean. Not yet live-verified: MOP /
 SWEEP_MOP_SYNC / SWEEP_THEN_MOP modes and `FAN_LEVEL_SUPER` inside a task.
 
+### 5.7 Zone (rectangle) cleaning
+
+Live-verified (read from the official app's request, then run from HA). Same
+request, one `CleanItem` per rectangle with
+`zone = {zoneType: ZONE_TYPE_ZONE, zoneId: 1.., selectionBounds, cleaningBounds}`:
+
+- `selectionBounds`: the 4 corners, **clockwise from the top-left**
+  (y grows upwards): (left, top), (right, top), (right, bottom), (left, bottom).
+- `cleaningBounds`: **every cell of the rectangle's outline**, clockwise from
+  the top-left corner, each cell once (a 17 x 18 cell zone gives 66 points).
+
+Both are `GridPoint {x, y}` (int32) in the robot-pose grid frame (§6.2, border
+offset included). Both are required: either alone is rejected. With 4 corners
+in `cleaningBounds` the robot drives to the first corner and gives up.
+
+The robot answers "cannot reach that area" for a zone with the dock inside.
+`vacuum.send_command` → `clean_zones` takes rectangles as fractions of the map
+camera image (`zones.image_to_grid` undoes the render's flip, rotation
+and margin), shrinks each to the floor it covers and cuts the dock out
+(`narwal_client/zones.py`). The websocket command `narwal/fit_zones` returns
+the same result for previews. `dry_run: true` builds and logs the request
+without sending it. The app also sets `mopStrengthLevel`, `overlapLevel` and
+`option`; they are not needed.
+
 ## 6. Map
 
 ### 6.1 `GetMap_Response.map` = `StaticMapPayload`

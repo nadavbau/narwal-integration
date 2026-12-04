@@ -71,6 +71,18 @@ def _decode_packed_varints(data: bytes) -> list[int]:
     return pixels
 
 
+def decode_grid(compressed: bytes) -> list[int] | None:
+    """Compressed map grid -> cell values. None if it can't be decompressed."""
+    try:
+        raw = zlib.decompress(compressed)
+    except zlib.error:
+        try:
+            raw = zlib.decompress(compressed, 47)
+        except zlib.error:
+            return None
+    return _decode_packed_varints(raw)
+
+
 def _darken(color: tuple[int, int, int], amount: int = 80) -> tuple[int, int, int]:
     return (
         max(0, color[0] - amount),
@@ -103,6 +115,9 @@ def render_snapshot(
         scale=scale, markers=markers, rotate=snapshot.rotate_angle,
         highlight_room=active_room_id,
     )
+
+
+MARGIN_CELLS = 8  # padding render_map adds around the map, in grid cells
 
 
 def _draw_markers_at(img, markers, scale: int) -> None:
@@ -155,16 +170,10 @@ def render_map(
         _LOGGER.error("Pillow is required for map rendering — pip install Pillow")
         return b""
 
-    try:
-        decompressed = zlib.decompress(compressed_grid)
-    except zlib.error:
-        try:
-            decompressed = zlib.decompress(compressed_grid, 47)
-        except zlib.error:
-            _LOGGER.warning("Could not decompress map grid (%d bytes)", len(compressed_grid))
-            return b""
-
-    pixels = _decode_packed_varints(decompressed)
+    pixels = decode_grid(compressed_grid)
+    if pixels is None:
+        _LOGGER.warning("Could not decompress map grid (%d bytes)", len(compressed_grid))
+        return b""
     expected = width * height
 
     if len(pixels) < expected:
@@ -239,7 +248,7 @@ def render_map(
         img = img.rotate(rotate, expand=True)
 
     # Margin so a dock/robot sitting on the map edge isn't clipped.
-    margin = 8 * scale
+    margin = MARGIN_CELLS * scale
     padded = Image.new("RGB", (img.size[0] + 2 * margin, img.size[1] + 2 * margin), COLOR_UNKNOWN)
     padded.paste(img, (margin, margin))
     img = padded

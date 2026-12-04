@@ -19,6 +19,7 @@ from .const import CLEAN_MODE_MAP, FAN_SPEED_LIST, FAN_SPEED_MAP, FAN_SPEED_REVE
 from .coordinator import NarwalCoordinator
 from .entity import NarwalEntity
 from .narwal_client import CleanMode, FanLevel, MopHumidity
+from .narwal_client.zones import fit_image_zone
 from .narwal_client.models import (
     ACTIVITY_CLEANING,
     ACTIVITY_DOCKED,
@@ -212,6 +213,11 @@ class NarwalVacuum(NarwalEntity, StateVacuumEntity):
         clean_rooms  params: rooms: [ids], mode: "Vacuum & Mop", fan_speed:
                      "Strong", mop_humidity: "wet", passes: 2 (all optional
                      except rooms)
+        clean_zones  params: zones: [[x1, y1, x2, y2], ...] as fractions (0-1)
+                     of the map camera image from its top-left corner, plus
+                     the same optional mode / fan_speed / mop_humidity /
+                     passes as clean_rooms; each zone is shrunk to the floor
+                     and kept off the dock; dry_run: true only logs the request
         wash_mop | dry_mop | wash_and_dry_mop | empty_dustbin
         """
         p = params if isinstance(params, dict) else {}
@@ -219,25 +225,80 @@ class NarwalVacuum(NarwalEntity, StateVacuumEntity):
             rooms = p.get("rooms") or []
             if not rooms:
                 raise ServiceValidationError("clean_rooms needs params.rooms (a list of room ids)")
-            mode_name = p.get("mode")
-            if mode_name is not None and mode_name not in CLEAN_MODE_MAP:
-                raise ServiceValidationError(f"Unknown mode {mode_name!r}; use one of {list(CLEAN_MODE_MAP)}")
-            fan_name = p.get("fan_speed")
-            if fan_name is not None and fan_name not in FAN_SPEED_MAP:
-                raise ServiceValidationError(f"Unknown fan_speed {fan_name!r}; use one of {FAN_SPEED_LIST}")
-            mop_name = p.get("mop_humidity")
-            if mop_name is not None and mop_name not in MOP_HUMIDITY_MAP:
-                raise ServiceValidationError(f"Unknown mop_humidity {mop_name!r}; use dry, normal or wet")
-            await self._clean_rooms(
-                [int(r) for r in rooms],
-                mode=CLEAN_MODE_MAP.get(mode_name) if mode_name else None,
-                fan=FAN_SPEED_MAP.get(fan_name) if fan_name else None,
-                mop=MOP_HUMIDITY_MAP.get(mop_name) if mop_name else None,
-                passes=int(p["passes"]) if p.get("passes") else None,
-            )
+            await self._clean_rooms([int(r) for r in rooms], **_clean_options(p))
+        elif command == "clean_zones":
+            await self._clean_zones(p.get("zones") or [], dry_run=bool(p.get("dry_run")), **_clean_options(p))
         elif command in _SIMPLE_COMMANDS:
             await self._run(getattr(self.coordinator.client, _SIMPLE_COMMANDS[command])())
         else:
             raise ServiceValidationError(
-                f"Unknown command {command!r}; supported: clean_rooms, {', '.join(_SIMPLE_COMMANDS)}"
+                f"Unknown command {command!r}; supported: clean_rooms, clean_zones, "
+                f"{', '.join(_SIMPLE_COMMANDS)}"
             )
+
+    async def _clean_zones(self, zones: list[Any], dry_run: bool = False, **options: Any) -> None:
+        """Clean rectangles drawn on the map image (fractions of its size)."""
+        if not zones:
+            raise ServiceValidationError("clean_zones needs params.zones: [[x1, y1, x2, y2], ...]")
+        snapshot = self.state_data.map
+        if snapshot is None:
+            # Robot asleep at startup: wake it first, map reads never do.
+            client = self.coordinator.client
+            if client.probably_asleep():
+                await self._run(client.wake())
+            await self._run(client.fetch_rooms())
+            snapshot = self.state_data.map
+        if snapshot is None:
+            raise ServiceValidationError("Map not loaded yet; can't place zones")
+        rects = []
+        for zone in zones:
+            try:
+                x1, y1, x2, y2 = (float(v) for v in zone)
+            except (TypeError, ValueError):
+                raise ServiceValidationError(f"Bad zone {zone!r}; use [x1, y1, x2, y2] (0-1)") from None
+            if not all(0.0 <= v <= 1.0 for v in (x1, y1, x2, y2)) or x1 == x2 or y1 == y2:
+                raise ServiceValidationError(
+                    f"Bad zone {zone!r}; corners are fractions (0-1) of the map image and must differ"
+                )
+            # Shrunk to the floor and kept off the dock (the robot refuses a zone
+            # with the dock inside); the card previews this via narwal/fit_zones.
+            fitted = fit_image_zone(snapshot, x1, y1, x2, y2)
+            if fitted is None:
+                raise ServiceValidationError(f"Zone {zone!r} has no floor to clean (outside the map, or only the dock)")
+            rects.append(fitted)
+        kwargs = {
+            "mode": options["mode"] or self.coordinator.selected_clean_mode,
+            "fan_level": options["fan"],
+            "mop_humidity": options["mop"],
+            "passes": options["passes"] or self.coordinator.clean_passes,
+        }
+        if dry_run:
+            # Build the request without sending it: logged and fired as narwal_zone_dry_run.
+            from .narwal_client.proto import decode
+            request = self.coordinator.client.build_clean_request([], zones=rects, **kwargs)
+            data = {"zones": [list(map(float, z)) for z in zones], "rects": [list(r) for r in rects],
+                    "task": decode("StartClean_Request", request).get("task", {})}
+            _LOGGER.warning("clean_zones dry run, nothing sent: %s", data)
+            self.hass.bus.async_fire("narwal_zone_dry_run", data)
+            return
+        await self._run(self.coordinator.client.clean_zones(rects, **kwargs))
+        await self.coordinator.async_request_refresh()
+
+
+def _clean_options(p: dict[str, Any]) -> dict[str, Any]:
+    """Validate the optional mode / fan_speed / mop_humidity / passes params."""
+    mode_name = p.get("mode")
+    if mode_name is not None and mode_name not in CLEAN_MODE_MAP:
+        raise ServiceValidationError(f"Unknown mode {mode_name!r}; use one of {list(CLEAN_MODE_MAP)}")
+    fan_name = p.get("fan_speed")
+    if fan_name is not None and fan_name not in FAN_SPEED_MAP:
+        raise ServiceValidationError(f"Unknown fan_speed {fan_name!r}; use one of {FAN_SPEED_LIST}")
+    mop_name = p.get("mop_humidity")
+    if mop_name is not None and mop_name not in MOP_HUMIDITY_MAP:
+        raise ServiceValidationError(f"Unknown mop_humidity {mop_name!r}; use dry, normal or wet")
+    return {
+        "mode": CLEAN_MODE_MAP.get(mode_name) if mode_name else None,
+        "fan": FAN_SPEED_MAP.get(fan_name) if fan_name else None,
+        "mop": MOP_HUMIDITY_MAP.get(mop_name) if mop_name else None,
+        "passes": int(p["passes"]) if p.get("passes") else None,
+    }
