@@ -132,6 +132,10 @@ async def test_pushes_drive_activity(hass: HomeAssistant, setup) -> None:
     assert state.attributes["fan_speed"] == "Strong"
     assert state.attributes["current_room"] == "Galley"
     assert hass.states.get(_eid(hass, "sensor", "cleaned_area")).state == "3.5"
+    # Dropping the state class makes Home Assistant raise a statistics repair issue
+    # for everyone who already has history for these sensors.
+    for key in ("cleaned_area", "elapsed_time"):
+        assert hass.states.get(_eid(hass, "sensor", key)).attributes["state_class"] == "measurement"
     assert hass.states.get(_eid(hass, "sensor", "current_room")).state == "Galley"
 
     paused = {**cleaning, "robotTaskStatus": {**cleaning["robotTaskStatus"], "pauseStatus": True}}
