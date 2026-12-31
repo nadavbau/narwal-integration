@@ -23,7 +23,12 @@ jobs:
           cache-dependency-path: requirements_test.txt
 
       - name: Install dependencies
-        run: pip install -r requirements_test.txt
+        run: |
+          pip install -r requirements_test.txt
+          # Some of Home Assistant's dependencies float to releases it doesn't
+          # support yet (e.g. habluetooth), so apply the versions it pins.
+          constraints=$(python -c 'import importlib.util as u, pathlib; print(pathlib.Path(u.find_spec("homeassistant").origin).with_name("package_constraints.txt"))')
+          pip install -r requirements_test.txt -c "$constraints"
 
       - name: Run tests
         run: pytest -q
